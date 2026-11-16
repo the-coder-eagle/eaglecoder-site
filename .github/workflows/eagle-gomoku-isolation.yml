@@ -1,0 +1,169 @@
+name: Eagle Gomoku isolated fixture
+on:
+  push:
+    branches: [ci/eagle-gomoku-isolation]
+    paths: ['.github/workflows/eagle-gomoku-isolation.yml']
+
+permissions: {}
+
+jobs:
+  isolated-play:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 6
+    steps:
+      - name: Check isolation without modifying its policy
+        shell: bash
+        run: |
+          set -eu
+          node --version
+          /opt/google/chrome/chrome --version
+          if ! command -v bwrap >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          bwrap --unshare-user --unshare-net --clearenv --ro-bind /usr /usr \
+            --symlink usr/lib /lib --symlink usr/lib64 /lib64 --proc /proc -- \
+            /usr/bin/awk 'NR>1 {exit 1}' /proc/net/route
+          echo 'No outbound IPv4 route in isolated namespace'
+      - name: Play the project-owned synthetic fixture with Chromium sandbox enabled
+        shell: bash
+        run: |
+          set -eu
+          cat > "$RUNNER_TEMP/eagle-gomoku-fixture.mjs" <<'EAGLE_FIXTURE_EOF'
+          // The pilot runs only these exact, project-owned bytes. Never accept arbitrary ticket HTML.
+          import { spawn } from 'node:child_process';
+          import { createHash } from 'node:crypto';
+          
+          export const GOMOKU_FIXTURE_HTML = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>五子棋测试</title>
+          <style>body{font:16px sans-serif}#board{display:grid;grid-template-columns:repeat(15,24px)}.cell{width:24px;height:24px}.cell[data-stone="1"]{background:#222}.cell[data-stone="2"]{background:#fff}.win{outline:2px solid red}</style>
+          <h1>五子棋</h1><p id="status"></p><button id="undo">悔棋</button><button id="restart">重开</button><div id="board"></div>
+          <script>
+          const N=15,board=document.querySelector('#board'),info=document.querySelector('#status'),undo=document.querySelector('#undo');
+          let grid,turn,moves,wins;const cells=[];
+          function line(r,c,p){for(const [dr,dc] of [[0,1],[1,0],[1,1],[1,-1]]){const a=[[r,c]];for(const d of [-1,1]){let y=r+dr*d,x=c+dc*d;while(grid[y]?.[x]===p){a.push([y,x]);y+=dr*d;x+=dc*d;}}if(a.length>=5)return a;}return [];}
+          function draw(){for(let r=0;r<N;r++)for(let c=0;c<N;c++){const b=cells[r*N+c];b.dataset.stone=String(grid[r][c]);b.classList.toggle('win',wins.some(([y,x])=>y===r&&x===c));}info.textContent=wins.length?(turn===1?'黑棋获胜':'白棋获胜'):moves.length===N*N?'平局':turn===1?'轮到黑棋':'轮到白棋';undo.disabled=!moves.length;}
+          function play(r,c){if(wins.length||grid[r][c])return;const p=turn;grid[r][c]=p;moves.push([r,c,p]);wins=line(r,c,p);if(!wins.length)turn=3-p;draw();}
+          function reset(){grid=Array.from({length:N},()=>Array(N).fill(0));turn=1;moves=[];wins=[];draw();}
+          for(let r=0;r<N;r++)for(let c=0;c<N;c++){const b=document.createElement('button');b.className='cell';b.type='button';b.setAttribute('aria-label',String(r+1)+','+String(c+1));b.onclick=()=>play(r,c);cells.push(b);board.append(b);}
+          undo.onclick=()=>{if(moves.length){const [r,c,p]=moves.pop();grid[r][c]=0;turn=p;wins=[];draw();}};
+          document.querySelector('#restart').onclick=reset;reset();
+          </script></html>
+          `;
+          export const GOMOKU_FIXTURE_SHA256 = createHash('sha256').update(GOMOKU_FIXTURE_HTML).digest('hex');
+          
+          const TIMEOUT = 14000;
+          function connect(proc) {
+            const pending=new Map();
+            let id=0, buffered='';
+            let terminal;
+            const close=(e)=>{terminal=e;for(const {reject} of pending.values())reject(e);pending.clear();};
+            proc.once('error',close);
+            proc.once('exit',()=>close(Error('sandbox exited')));
+            proc.stdin.on('error',close);
+            proc.stdout.on('error',close);
+            proc.stdout.setEncoding('utf8');
+            proc.stdout.on('data',chunk=>{
+              buffered+=chunk;
+              if(buffered.length>1024*1024){close(Error('protocol response too large'));proc.kill('SIGKILL');return;}
+              let end;
+              while((end=buffered.indexOf('\0'))>=0){
+                const frame=buffered.slice(0,end); buffered=buffered.slice(end+1);
+                let data;try{data=JSON.parse(frame);}catch{close(Error('invalid protocol response'));return;}
+                const promise=pending.get(data.id);
+                if(!promise)continue;
+                pending.delete(data.id);
+                if(data.error)promise.reject(Error('browser protocol error'));else promise.resolve(data.result);
+              }
+            });
+            return {close,send(method,params={},sessionId){
+              if(terminal)return Promise.reject(terminal);
+              return new Promise((resolve,reject)=>{
+                const key=++id; pending.set(key,{resolve,reject});
+                proc.stdin.write(JSON.stringify({id:key,method,params,...(sessionId?{sessionId}:{})})+'\0');
+              });
+            }};
+          }
+          
+          export async function verifyGomokuBrowser({html}={}) {
+            // Do not rely on matching selector names, a user-supplied digest, or request claims.
+            if(html!==GOMOKU_FIXTURE_HTML)return {status:'unavailable',reason:'fixture_not_allowlisted',checks:{}};
+            let proc,cdp,timer,ready=false,browserReady=false;
+            const checks={};
+            try{
+              // A fresh filesystem and network/PID namespaces; never bind the project, HOME,
+              // service credentials or host sockets. Chromium's own sandbox remains enabled.
+              proc=spawn('/usr/bin/bwrap',[
+                '--unshare-all','--unshare-user','--die-with-parent','--new-session','--clearenv',
+                '--ro-bind','/usr/lib','/usr/lib','--ro-bind','/usr/lib64','/usr/lib64',
+                '--ro-bind','/opt/google/chrome','/opt/google/chrome',
+                '--ro-bind','/usr/bin/sh','/usr/bin/sh','--symlink','usr/bin','/bin',
+                '--symlink','usr/lib','/lib','--symlink','usr/lib64','/lib64',
+                '--dir','/etc','--proc','/proc','--dev','/dev','--tmpfs','/tmp',
+                '--setenv','PATH','/usr/bin','--setenv','HOME','/tmp',
+                '--setenv','LANG','C.UTF-8','--chdir','/tmp',
+                '--','/usr/bin/sh','-c','exec 3<&0 4>&1; exec </dev/null >/dev/null; exec "$@"',
+                'chrome-pipe','/opt/google/chrome/chrome','--headless',
+                '--remote-debugging-pipe','--user-data-dir=/tmp/chromium-profile',
+                '--disable-background-networking','--disable-gpu','--no-first-run','about:blank'
+              ],{cwd:'/tmp',env:{PATH:'/usr/bin',LANG:'C.UTF-8'},stdio:['pipe','pipe','ignore']});
+              cdp=connect(proc);
+              timer=setTimeout(()=>cdp.close(Error('sandbox timed out')),TIMEOUT);
+              const version=await cdp.send('Browser.getVersion');
+              if(!/^(?:HeadlessChrome|Chrome)\//.test(version?.product??''))throw Error('unexpected browser');
+              browserReady=true;
+              const {targetId}=await cdp.send('Target.createTarget',{url:'about:blank'});
+              const {sessionId}=await cdp.send('Target.attachToTarget',{targetId,flatten:true});
+              const page=(method,params={})=>cdp.send(method,params,sessionId);
+              await page('Emulation.setDeviceMetricsOverride',{width:800,height:760,deviceScaleFactor:1,mobile:false});
+              const evaluate=async expression=>{
+                const result=await page('Runtime.evaluate',{expression,returnByValue:true});
+                if(result.exceptionDetails)throw Error('page evaluation error');
+                return result.result.value;
+              };
+              const read=()=>evaluate(`(()=>({n:document.querySelectorAll('.cell').length,
+                stones:[...document.querySelectorAll('.cell')].map(e=>Number(e.dataset.stone)),
+                wins:[...document.querySelectorAll('.cell')].flatMap((e,i)=>e.classList.contains('win')?[i]:[]),
+                status:document.querySelector('#status')?.textContent,
+                undo:document.querySelector('#undo')?.disabled}))()`);
+              const click=async selector=>{
+                const point=await evaluate(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});if(!e)throw Error('missing control');const b=e.getBoundingClientRect();return {x:b.x+b.width/2,y:b.y+b.height/2};})()`);
+                await page('Input.dispatchMouseEvent',{type:'mousePressed',...point,button:'left',clickCount:1});
+                await page('Input.dispatchMouseEvent',{type:'mouseReleased',...point,button:'left',clickCount:1});
+              };
+              const cell=(r,c)=>`#board .cell:nth-child(${r*15+c+1})`;
+              await page('Page.navigate',{url:'data:text/html;charset=utf-8,'+encodeURIComponent(html)});
+              for(let i=0;i<30;i++){
+                if(await evaluate("document.querySelectorAll('.cell').length").catch(()=>0)===225){ready=true;break;}
+                await new Promise(resolve=>setTimeout(resolve,75));
+              }
+              if(!ready)throw Error('board did not initialize');
+              let state=await read();
+              checks.initial_board=state.n===225&&state.stones.every(n=>n===0)&&state.status==='轮到黑棋'&&state.undo;
+              await click(cell(0,0));state=await read();
+              checks.alternating_moves=state.stones[0]===1&&state.status==='轮到白棋';
+              await click(cell(0,0));state=await read();
+              checks.occupied_cell=state.stones[0]===1&&state.stones.filter(Boolean).length===1&&state.status==='轮到白棋';
+              await click(cell(1,0));state=await read();
+              checks.alternating_moves&&=state.stones[15]===2&&state.status==='轮到黑棋';
+              for(let c=1;c<5;c++){await click(cell(0,c));if(c<4)await click(cell(1,c));}
+              state=await read();
+              checks.five_in_row=state.status==='黑棋获胜'&&state.wins.join(',')==='0,1,2,3,4';
+              await click(cell(2,0));state=await read();
+              checks.lock_after_win=state.stones[30]===0&&state.status==='黑棋获胜';
+              await click('#undo');state=await read();
+              checks.undo=state.stones[4]===0&&state.wins.length===0&&state.status==='轮到黑棋';
+              await click('#restart');state=await read();
+              checks.restart=state.stones.every(n=>n===0)&&state.wins.length===0&&state.status==='轮到黑棋'&&state.undo;
+              return {status:Object.values(checks).every(Boolean)?'passed':'failed',browser:version.product,checks,fixture_sha256:GOMOKU_FIXTURE_SHA256};
+            }catch{
+              return {status:browserReady?'failed':'unavailable',reason:browserReady?'browser_check_interrupted':'isolated_browser_unavailable',checks,fixture_sha256:GOMOKU_FIXTURE_SHA256};
+            }finally{
+              clearTimeout(timer); cdp?.close(Error('finished'));proc?.kill('SIGKILL');
+            }
+          }
+          
+          const result=await verifyGomokuBrowser({html:GOMOKU_FIXTURE_HTML});
+          console.log(JSON.stringify(result));
+          if(result.status!=='passed')process.exitCode=1;
+          EAGLE_FIXTURE_EOF
+          node "$RUNNER_TEMP/eagle-gomoku-fixture.mjs"
