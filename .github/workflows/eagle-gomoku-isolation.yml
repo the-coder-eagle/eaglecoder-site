@@ -21,9 +21,10 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends bubblewrap
           fi
+          awk_binary="$(readlink -f "$(command -v awk)")"
           bwrap --unshare-user --unshare-net --clearenv --ro-bind /usr /usr \
             --symlink usr/lib /lib --symlink usr/lib64 /lib64 --proc /proc -- \
-            /usr/bin/awk 'NR>1 {exit 1}' /proc/net/route
+            "$awk_binary" 'NR>1 {exit 1}' /proc/net/route
           echo 'No outbound IPv4 route in isolated namespace'
       - name: Play the project-owned synthetic fixture with Chromium sandbox enabled
         shell: bash
@@ -89,6 +90,7 @@ jobs:
             if(html!==GOMOKU_FIXTURE_HTML)return {status:'unavailable',reason:'fixture_not_allowlisted',checks:{}};
             let proc,cdp,timer,ready=false,browserReady=false;
             const checks={};
+            let diagnostic='';
             try{
               // A fresh filesystem and network/PID namespaces; never bind the project, HOME,
               // service credentials or host sockets. Chromium's own sandbox remains enabled.
@@ -105,7 +107,8 @@ jobs:
                 'chrome-pipe','/opt/google/chrome/chrome','--headless',
                 '--remote-debugging-pipe','--user-data-dir=/tmp/chromium-profile',
                 '--disable-background-networking','--disable-gpu','--no-first-run','about:blank'
-              ],{cwd:'/tmp',env:{PATH:'/usr/bin',LANG:'C.UTF-8'},stdio:['pipe','pipe','ignore']});
+              ],{cwd:'/tmp',env:{PATH:'/usr/bin',LANG:'C.UTF-8'},stdio:['pipe','pipe','pipe']});
+              proc.stderr.on('data',chunk=>{if(diagnostic.length<3000)diagnostic+=String(chunk).slice(0,3000-diagnostic.length);});
               cdp=connect(proc);
               timer=setTimeout(()=>cdp.close(Error('sandbox timed out')),TIMEOUT);
               const version=await cdp.send('Browser.getVersion');
@@ -156,6 +159,7 @@ jobs:
               checks.restart=state.stones.every(n=>n===0)&&state.wins.length===0&&state.status==='轮到黑棋'&&state.undo;
               return {status:Object.values(checks).every(Boolean)?'passed':'failed',browser:version.product,checks,fixture_sha256:GOMOKU_FIXTURE_SHA256};
             }catch{
+              if(diagnostic)console.error(diagnostic);
               return {status:browserReady?'failed':'unavailable',reason:browserReady?'browser_check_interrupted':'isolated_browser_unavailable',checks,fixture_sha256:GOMOKU_FIXTURE_SHA256};
             }finally{
               clearTimeout(timer); cdp?.close(Error('finished'));proc?.kill('SIGKILL');
